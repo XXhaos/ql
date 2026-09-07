@@ -29,12 +29,14 @@ docker build -f Dockerfile.nodeseek-browser -t nodeseek-browser:1.0.0 .
 docker run -d \
   --name nodeseek-browser \
   --restart unless-stopped \
+  --init \
+  --pids-limit 512 \
   --network 1panel-network \
   --shm-size 512m \
   --memory 1g \
   nodeseek-browser:1.0.0
 ```
 
-不要为该服务映射公网端口。
+`--init` 用来回收浏览器退出后留下的子进程，PID 上限可防止异常情况下拖垮宿主机。镜像内置的健康检查只访问轻量的 OpenAPI 路由，不会周期性启动浏览器。不要为该服务映射公网端口。
 
 脚本通知统一调用青龙系统通知；账号数据由浏览器扩展写入青龙环境变量。

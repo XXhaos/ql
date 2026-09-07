@@ -2,4 +2,11 @@ FROM ghcr.io/thephaseless/byparr:2.1.0@sha256:01a46a2865d9a6db5eb8ead04ec0dd33b8
 
 COPY --chown=ubuntu:ubuntu nodeseek_browser.py /app/nodeseek_browser.py
 
+# The upstream /health endpoint launches a full Camoufox instance. Running it
+# every few minutes leaves Firefox subprocesses for PID 1 to reap and can
+# eventually exhaust the container's process table. OpenAPI is a lightweight
+# readiness check and never starts a browser.
+HEALTHCHECK --interval=5m --timeout=5s --start-period=10s --retries=3 \
+  CMD curl -fsS http://127.0.0.1:8191/openapi.json >/dev/null || exit 1
+
 ENTRYPOINT ["/app/.venv/bin/python", "-m", "uvicorn", "nodeseek_browser:app", "--host", "0.0.0.0", "--port", "8191", "--log-level", "warning", "--no-access-log"]
