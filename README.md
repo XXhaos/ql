@@ -4,7 +4,7 @@
 
 - `ithome_ql.js`：IT之家签到，读取 `ITHOME_USER_HASH`。
 - `nodeseek_ql.js`：NodeSeek 签到，读取 `NODESEEK_DATA`，并调用同目录的 `nodeseek_http.py`。
-- `tg_bot_ql.py`：Telegram 多机器人自动签到（支持发送指令与复用/点击内联按钮），读取 `TG_SIGN_API_ID`、`TG_SIGN_API_HASH`、`TG_SIGN_SESSION` 及多条 `TG_SIGN_BOT`。
+- `tg_bot_ql.py`：Telegram 多机器人自动签到（支持发送指令、复用/点击面板内联按钮、多模态视觉看图选按钮三种模式），读取 `TG_SIGN_API_ID`、`TG_SIGN_API_HASH`、`TG_SIGN_SESSION`、多条 `TG_SIGN_BOT` 及可选的 `TG_VISION_*` 变量。
 
 运行前需在青龙「依赖管理 → Python3」中安装依赖：
 
@@ -45,27 +45,46 @@ docker run -d \
 
 ## Telegram 多机器人自动签到（`tg_bot_ql.py`）
 
-### 1. 凭证环境变量
+### 1. 环境变量说明
 
-在青龙「环境变量」中配置以下 3 项（只需配置一次）：
+#### 基础凭证（必填，只需配置一次）
 
 - `TG_SIGN_API_ID`：Telegram 官方 `https://my.telegram.org` 中的 `App api_id`
 - `TG_SIGN_API_HASH`：对应的 `App api_hash`
 - `TG_SIGN_SESSION`：`Telethon` 扫码登录导出的 `StringSession` 字符串（设备显示名为 `QingLong Checkin`，勿提交至代码仓库）
 
-### 2. 机器人增删改查（青龙网页后台直接操作）
+#### 多模态视觉接口（使用 `vision` 模式时配置，基于标准库调用，无需额外安装 Python 包）
 
-每个待签到机器人对应青龙「环境变量」中的**一条同名变量 `TG_SIGN_BOT`**，「备注」填写中文名称（推送通知时直接展示备注名）：
+- `TG_VISION_API_KEY`：OpenAI 兼容多模态接口的 API Key（启用 `vision` 模式的机器人时必填）
+- `TG_VISION_API_BASE`：可选，默认 `https://open.bigmodel.cn/api/paas/v4`
+- `TG_VISION_MODEL`：可选，默认 `glm-4v-flash`
 
-- **直接发指令 / 文字签到（`text` 模式）**
-  - 格式：`@机器人用户名 | text | 发送内容`
-  - 示例：`@madowchat_bot | text | /qd`
-  - 示例：`@HDHiveBot | text | /checkin`
-- **点面板内联按钮签到（`button` 模式，优先复用历史面板按钮，缺失或失效时自动发送兜底指令重新唤出）**
-  - 格式：`@机器人用户名 | button | 兜底面板指令 | 按钮文字关键字`
-  - 示例：`@RosembyBot | button | /start | 签到`
+#### 运行控制（可选）
 
-日常维护无需修改代码：
+- `TG_SIGN_JITTER_MAX`：启动前防风控随机延迟上限秒数，默认 `25`（在 `3 ~ 25` 秒间随机；设为 `0` 关闭延迟）
+- `TG_SIGN_NO_JITTER`：设为 `1` 时跳过启动前随机延迟，便于手动调试
+
+### 2. 机器人配置格式（`TG_SIGN_BOT`）
+
+每个待签到机器人对应青龙「环境变量」中的**一条同名变量 `TG_SIGN_BOT`**，「备注」填写中文名称（推送汇总通知时直接展示备注名；单条变量值也支持多行，以 `#` 开头的行会被忽略）：
+
+1. **直接发指令 / 文字签到（`text` 模式，支持别名 `cmd` / `command` / `文字` / `指令`）**
+   - 格式：`@机器人用户名 | text | 发送内容 [| 可选二次点击按钮关键字]`（也可简写为两列 `@机器人用户名 | 发送内容`）
+   - 示例：`@madowchat_bot | text | /qd`
+   - 示例：`@HDHiveBot | text | /checkin`
+2. **点面板内联按钮签到（`button` 模式，支持别名 `btn` / `click` / `按钮`）**
+   - 格式：`@机器人用户名 | button | [兜底面板指令，默认 /start] | [按钮文字关键字，默认 签到]`
+   - 示例：`@RosembyBot | button | /start | 签到`
+   - 机制：优先扫描最近 50 条历史消息复用已有内联回调按钮（不刷屏，自动识别新消息回复、回调弹窗提示与原面板编辑）；仅在无历史面板或按钮失效时才发送兜底指令唤出新面板。
+3. **多模态视觉看图选按钮签到（`vision` 模式，支持别名 `captcha` / `img` / `看图` / `图像`）**
+   - 格式：`@机器人用户名 | vision | [触发指令，默认 /checkin] [| 可选前置入口按钮关键字]`
+   - 示例（发指令直接出图）：`@某某Bot | vision | /checkin`
+   - 示例（发指令出面板后先点前置按钮再出图）：`@某某Bot | vision | /start | 签到`
+   - 机制：高频轮询获取图片与候选内联按钮（检测到「今日已签/已签到」状态直接跳过防误触，自动剔除「刷新/换一张/取消/关闭/返回/放弃」等控制按钮），调用 `TG_VISION_*` 接口选出匹配按钮并自动完成点击。
+
+### 3. 日常增删改查（青龙网页后台直接操作）
+
+日常维护无需修改代码或定时任务：
 - **查看**：在青龙「环境变量」搜索 `TG_SIGN_BOT`；
-- **新增**：新建一条名称为 `TG_SIGN_BOT` 的变量并保存，原有定时任务（`task XXhaos_ql_main/tg_bot_ql.py`）下次执行会自动包含它；
+- **新增**：新建一条名称为 `TG_SIGN_BOT` 的变量并保存，原有定时任务（`task XXhaos_ql_main/tg_bot_ql.py`，默认 `8 0 * * *`）下次执行会自动包含它；
 - **修改 / 暂停 / 删除**：直接在对应 `TG_SIGN_BOT` 行右侧点击「编辑」、「禁用」（临时停签，随时可重新启用）或「删除」。
