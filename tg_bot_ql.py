@@ -17,6 +17,7 @@ import os
 import random
 import re
 import sys
+import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
@@ -40,7 +41,7 @@ DEVICE_PARAMS = {
 }
 
 EXPIRED_HINTS = ("过期", "失效", "重新", "刷新", "expired", "invalid", "timeout")
-FAILURE_HINTS = ("失败", "错误", "异常", "未绑定", "请先登录", "error", "failed", "回答错误", "验证失败")
+FAILURE_HINTS = ("失败", "错误", "异常", "未绑定", "请先登录", "error", "failed", "回答错误", "验证失败", "超时")
 
 
 @dataclass
@@ -137,7 +138,8 @@ def parse_bot_line(raw_line: str, remark: str = "") -> Optional[BotTask]:
     second_lower = parts[1].lower()
     if second_lower in ("vision", "captcha", "img", "看图", "图像"):
         cmd = parts[2] if len(parts) >= 3 and parts[2] else "/checkin"
-        return BotTask(bot=bot, mode="vision", command=cmd, remark=remark.strip())
+        btn_txt = parts[3] if len(parts) >= 4 else ""
+        return BotTask(bot=bot, mode="vision", command=cmd, button_text=btn_txt, remark=remark.strip())
 
     if second_lower in ("button", "btn", "click", "按钮"):
         cmd = parts[2] if len(parts) >= 3 and parts[2] else "/start"
@@ -201,6 +203,7 @@ def find_callback_button(msg: Any, keyword: str) -> Optional[Any]:
     kw = keyword.strip().lower()
     for row in msg.buttons:
         for btn in row:
+            # 仅匹配标准内联回调按钮（MessageButton.data 非空，自动排除 WebApp / 外链 URL 按钮）
             raw_btn = getattr(btn, "button", None)
             has_cb_data = (
                 getattr(btn, "data", None) is not None
@@ -233,6 +236,15 @@ def extract_callback_buttons(msg: Any) -> List[Tuple[str, Any]]:
     return result
 
 
+def has_image_media(msg: Any) -> bool:
+    if getattr(msg, "photo", None) is not None:
+        return True
+    doc = getattr(msg, "document", None)
+    if doc is not None and str(getattr(doc, "mime_type", "")).startswith("image/"):
+        return True
+    return False
+
+
 async def fetch_new_bot_reply(
     client: TelegramClient,
     entity: Any,
@@ -251,6 +263,34 @@ async def fetch_new_bot_reply(
             bot_msgs2 = [m for m in reversed(msgs2) if not m.out]
             return bot_msgs2 or bot_msgs
         await asyncio.sleep(0.8)
+    return []
+
+
+async def fast_fetch_vision_reply(
+    client: TelegramClient,
+    entity: Any,
+    after_msg_id: int,
+    timeout: float = 12.0,
+) -> List[Any]:
+    """专为限时看图验证码设计的高频轮询：一旦出现带图+带按钮的消息立即返回，零多余等待"""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    first_seen_at: Optional[float] = None
+
+    while loop.time() < deadline:
+        msgs = await client.get_messages(entity, limit=6, min_id=after_msg_id)
+        bot_msgs = [m for m in reversed(msgs) if not m.out]
+        if bot_msgs:
+            # 如果已经拿到了带图片和回调按钮的验证码消息，分秒必争直接返回！
+            for m in reversed(bot_msgs):
+                if has_image_media(m) and extract_callback_buttons(m):
+                    return bot_msgs
+            # 如果只收到了纯文字（可能是“正在生成验证码...”或“今日已签到”），最多再等 0.8 秒确认没有后续图片
+            if first_seen_at is None:
+                first_seen_at = loop.time()
+            elif loop.time() - first_seen_at >= 0.8:
+                return bot_msgs
+        await asyncio.sleep(0.3)
     return []
 
 
@@ -294,7 +334,7 @@ async def click_and_collect(
     except Exception:
         pass
 
-    return "expired", "点击面板按钮后无任何新消息或提示响应"
+    return "expired", "点击旧面板按钮后无任何新消息或提示响应"
 
 
 async def sign_button_bot(client: TelegramClient, task: BotTask) -> str:
@@ -302,6 +342,7 @@ async def sign_button_bot(client: TelegramClient, task: BotTask) -> str:
     history = await client.get_messages(entity, limit=50)
     latest_id = history[0].id if history else 0
 
+    # 1. 优先复用最近历史记录中的内联签到按钮
     for msg in history:
         if msg.out:
             continue
@@ -313,6 +354,7 @@ async def sign_button_bot(client: TelegramClient, task: BotTask) -> str:
             print(f"{task.bot} 历史面板不可复用（{detail}），发送 {task.command} 重新唤出面板...")
             break
 
+    # 2. 兜底发送面板指令唤出新面板再点击
     sent = await client.send_message(entity, task.command)
     bot_msgs = await fetch_new_bot_reply(client, entity, after_msg_id=sent.id, timeout=14.0, settle_delay=1.0)
     if not bot_msgs:
@@ -330,6 +372,7 @@ async def sign_button_bot(client: TelegramClient, task: BotTask) -> str:
                 return f"[新面板] {detail}"
             raise RuntimeError(f"新面板点击「{task.button_text}」仍未成功：{detail}")
 
+    # 若发送兜底指令后直接返回了文本结果（无按钮）
     fallback_txt = " ; ".join(compact_text(m.raw_text or "") for m in bot_msgs if (m.raw_text or "").strip())
     raise RuntimeError(f"机器人回复中未找到「{task.button_text}」按钮，回复内容：{fallback_txt}")
 
@@ -341,6 +384,7 @@ async def sign_text_bot(client: TelegramClient, task: BotTask) -> str:
     if not bot_msgs:
         raise RuntimeError(f"发送 {task.command} 后 15 秒内未收到回复")
 
+    # 若配置了第 4 列按钮文字（或回复中带有需要二次确认点击的按钮）
     if task.button_text:
         new_latest_id = max(m.id for m in bot_msgs)
         for msg in reversed(bot_msgs):
@@ -368,11 +412,11 @@ def ask_vision_llm(img_bytes: bytes, options: List[str], caption: str = "") -> s
 
     b64_img = base64.b64encode(img_bytes).decode("utf-8")
     options_str = "、".join(f"「{opt}」" for opt in options)
-    hint_line = f"机器人题目提示：{caption}\n" if caption else ""
+    hint_line = f"题目提示：{caption}\n" if caption else ""
     prompt = (
         f"{hint_line}"
-        f"请观察这张图片，从以下候选按钮中选出最准确描述图片内容的一项：{options_str}。\n"
-        f"只输出你选择的那个按钮文字本身，严禁带引号、标点或任何多余解释。"
+        f"请观察图片，从以下候选按钮中选出最准确描述图片内容的一项：{options_str}。\n"
+        f"只输出你选中的那个按钮文字本身，严禁输出引号、标点或任何解释。"
     )
 
     url = f"{api_base.rstrip('/')}/chat/completions"
@@ -391,7 +435,7 @@ def ask_vision_llm(img_bytes: bytes, options: List[str], caption: str = "") -> s
             }
         ],
         "temperature": 0.01,
-        "max_tokens": 32,
+        "max_tokens": 24,
     }
 
     req = urllib.request.Request(
@@ -400,13 +444,13 @@ def ask_vision_llm(img_bytes: bytes, options: List[str], caption: str = "") -> s
         headers={
             "Content-Type": "application/json",
             "Authorization": f"Bearer {api_key}",
-            "User-Agent": "QingLong-TG-Checkin/2.0",
+            "User-Agent": "QingLong-TG-Checkin/2.1",
         },
         method="POST",
     )
 
     try:
-        with urllib.request.urlopen(req, timeout=25) as resp:
+        with urllib.request.urlopen(req, timeout=8) as resp:
             resp_data = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         err_body = exc.read().decode("utf-8", errors="replace")
@@ -426,19 +470,42 @@ def ask_vision_llm(img_bytes: bytes, options: List[str], caption: str = "") -> s
 async def sign_vision_bot(client: TelegramClient, task: BotTask) -> str:
     entity = await client.get_entity(task.bot)
     sent = await client.send_message(entity, task.command)
-    bot_msgs = await fetch_new_bot_reply(client, entity, after_msg_id=sent.id, timeout=16.0, settle_delay=1.5)
+    bot_msgs = await fast_fetch_vision_reply(client, entity, after_msg_id=sent.id, timeout=12.0)
     if not bot_msgs:
-        raise RuntimeError(f"发送 {task.command} 后 16 秒内未收到回复")
+        raise RuntimeError(f"发送 {task.command} 后 12 秒内未收到回复")
 
+    # 可选兼容：若配置了第 4 列前置按钮（如先点面板上的“签到”再出图），未配第 4 列则直接跳过此步
+    if task.button_text:
+        for msg in reversed(bot_msgs):
+            entry_btn = find_callback_button(msg, task.button_text)
+            if entry_btn is not None:
+                prev_latest = max(m.id for m in bot_msgs)
+                cb_ans = await entry_btn.click()
+                toast = (getattr(cb_ans, "message", None) or "").strip()
+                if any(w in toast for w in ("已签", "重复", "明天")):
+                    return f"弹窗提示：{toast}"
+                new_msgs = await fast_fetch_vision_reply(client, entity, after_msg_id=prev_latest, timeout=5.0)
+                if new_msgs:
+                    bot_msgs = new_msgs
+                else:
+                    await asyncio.sleep(0.8)
+                    refreshed = await client.get_messages(entity, ids=msg.id)
+                    if refreshed:
+                        bot_msgs = [refreshed]
+                break
+
+    t_start = time.monotonic()
     target_msg = None
     btn_pairs: List[Tuple[str, Any]] = []
     for msg in reversed(bot_msgs):
-        has_image = bool(getattr(msg, "photo", None)) or (
-            getattr(msg, "document", None) is not None
-            and str(getattr(msg.document, "mime_type", "")).startswith("image/")
-        )
         pairs = extract_callback_buttons(msg)
-        if has_image and pairs:
+        all_btn_text = " ".join(t for t, _ in pairs)
+        raw_txt = msg.raw_text or ""
+        # 防误触：若机器人返回的是带“今日已签/已签到”的主面板或提示，直接结束，绝不乱点按钮
+        if any(w in all_btn_text or w in raw_txt for w in ("今日已签", "已签到", "重复签到", "明天再来")):
+            return compact_text(raw_txt) if raw_txt.strip() else f"检测到已签状态（{all_btn_text}）"
+
+        if has_image_media(msg) and pairs:
             target_msg = msg
             btn_pairs = pairs
             break
@@ -450,6 +517,12 @@ async def sign_vision_bot(client: TelegramClient, task: BotTask) -> str:
             return summary
         raise RuntimeError(f"未收到图片验证码面板，机器人回复：{summary}")
 
+    # 排除非答案类的控制按钮，避免干扰 AI 四选一
+    ignore_kws = ("刷新", "换一张", "取消", "关闭", "返回", "放弃")
+    valid_pairs = [(t, b) for t, b in btn_pairs if not any(k in t for k in ignore_kws)]
+    if valid_pairs:
+        btn_pairs = valid_pairs
+
     img_bytes = await client.download_media(target_msg, file=bytes)
     if not img_bytes:
         raise RuntimeError("下载验证码图片失败（内容为空）")
@@ -459,21 +532,27 @@ async def sign_vision_bot(client: TelegramClient, task: BotTask) -> str:
 
     loop = asyncio.get_running_loop()
     chosen_text = await loop.run_in_executor(None, ask_vision_llm, img_bytes, options, caption)
-    print(f"  -> [AI识图] 选项: {options} | 命中: {chosen_text}")
 
     chosen_btn = next(btn for txt, btn in btn_pairs if txt == chosen_text)
-    await asyncio.sleep(random.uniform(1.2, 2.5))
+    # 若下载+AI识图总耗时不足 0.8 秒，补齐一点微停顿防外挂检测；若已超过 0.8 秒则立刻点击不浪费一毫秒
+    elapsed = time.monotonic() - t_start
+    if elapsed < 0.8:
+        await asyncio.sleep(0.8 - elapsed)
+
+    total_cost = time.monotonic() - t_start
+    print(f"  -> [AI识图] 候选: {options} | 命中: {chosen_text} (耗时 {total_cost:.2f}s)")
 
     new_latest_id = max(m.id for m in bot_msgs)
     status, detail = await click_and_collect(
-        client, entity, target_msg, chosen_btn, new_latest_id, wait_seconds=8.0
+        client, entity, target_msg, chosen_btn, new_latest_id, wait_seconds=6.5
     )
     if status == "ok":
-        return f"[识图:{chosen_text}] {detail}"
+        return f"[识图:{chosen_text} | {total_cost:.1f}s] {detail}"
     raise RuntimeError(f"点击识图按钮「{chosen_text}」后未获确认：{detail}")
 
 
 def is_apparent_failure(reply_summary: str) -> bool:
+    # 若包含明确已签或成功字样则视为正常
     if any(ok_word in reply_summary for ok_word in ("签到成功", "已签", "重复签到", "明天再来", "获得")):
         return False
     lower = reply_summary.lower()
