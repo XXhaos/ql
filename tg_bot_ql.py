@@ -3,7 +3,7 @@
 任务名称
 name: Telegram机器人签到
 定时规则
-cron: 12 0 * * *
+cron: 8 0 * * *
 """
 
 from __future__ import annotations
