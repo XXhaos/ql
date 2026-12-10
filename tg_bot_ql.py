@@ -58,6 +58,10 @@ class BotTask:
             return f"{self.remark} ({self.bot})"
         return self.bot
 
+    @property
+    def short_label(self) -> str:
+        return self.remark if self.remark else self.bot
+
 
 def _call_qlapi(method_name: str, payload: Any) -> Any:
     qlapi = getattr(builtins, "QLAPI", None)
@@ -316,7 +320,9 @@ async def click_and_collect(
     if bot_msgs:
         texts = [compact_text(m.raw_text or "") for m in bot_msgs if (m.raw_text or "").strip()]
         joined = " ; ".join(texts) if texts else "收到机器人响应"
-        if toast and toast not in joined:
+        norm_toast = re.sub(r"[^\w\u4e00-\u9fff]+", "", toast)
+        norm_joined = re.sub(r"[^\w\u4e00-\u9fff]+", "", joined)
+        if toast and norm_toast and norm_toast not in norm_joined:
             joined = f"{joined}（提示：{toast}）"
         return "ok", joined
 
@@ -559,6 +565,47 @@ def is_apparent_failure(reply_summary: str) -> bool:
     return any(h in lower for h in FAILURE_HINTS)
 
 
+def submit_or_fallback_notify(
+    status: str,
+    items: List[dict],
+    mark_read_bots: List[str],
+    fallback_title: str,
+    fallback_body: str,
+) -> None:
+    script_dir = os.path.dirname(os.path.abspath(__file__))
+    if script_dir not in sys.path:
+        sys.path.insert(0, script_dir)
+    try:
+        import checkin_push_ql  # type: ignore
+
+        checkin_push_ql.submit_report(
+            {
+                "source": "tg_bot",
+                "category": "Telegram 机器人",
+                "name": "Telegram 机器人",
+                "order": 30,
+                "status": status,
+                "items": items,
+                "mark_read_bots": mark_read_bots,
+            }
+        )
+        return
+    except Exception as exc:
+        print(f"提交统一汇总队列失败，回退单独通知：{exc}", file=sys.stderr)
+    send_ql_notify(fallback_title, fallback_body)
+
+
+async def mark_bot_read_safely(client: TelegramClient, bot_ref: str) -> bool:
+    try:
+        await client.send_read_acknowledge(
+            bot_ref, max_id=0, clear_mentions=True, clear_reactions=True
+        )
+        return True
+    except Exception as exc:
+        print(f"  -> 标记 {bot_ref} 已读时忽略异常：{exc}", file=sys.stderr)
+        return False
+
+
 async def run_all() -> int:
     api_id_raw = get_env_value("TG_SIGN_API_ID")
     api_hash = get_env_value("TG_SIGN_API_HASH")
@@ -590,6 +637,8 @@ async def run_all() -> int:
 
     failures = 0
     lines: List[str] = []
+    report_items: List[dict] = []
+    succeeded_bots: List[str] = []
 
     await client.connect()
     try:
@@ -616,23 +665,53 @@ async def run_all() -> int:
                 if is_apparent_failure(result):
                     failures += 1
                     lines.append(f"⚠️ {task.display_name}\n{result}")
+                    report_items.append(
+                        {"status": "warn", "label": task.display_name, "detail": result}
+                    )
                 else:
                     lines.append(f"✅ {task.display_name}\n{result}")
+                    report_items.append(
+                        {"status": "ok", "label": task.display_name, "detail": result}
+                    )
+                    succeeded_bots.append(task.bot)
+                    await asyncio.sleep(0.5)
+                    await mark_bot_read_safely(client, task.bot)
             except FloodWaitError as exc:
                 failures += 1
                 msg = f"触发 Telegram 限流，需等待 {exc.seconds} 秒"
                 print(f"  -> ❌ {msg}", file=sys.stderr)
                 lines.append(f"❌ {task.display_name}\n{msg}")
+                report_items.append(
+                    {"status": "error", "label": task.display_name, "detail": msg}
+                )
             except Exception as exc:
                 failures += 1
                 msg = str(exc)
                 print(f"  -> ❌ {msg}", file=sys.stderr)
                 lines.append(f"❌ {task.display_name}\n{msg}")
+                report_items.append(
+                    {"status": "error", "label": task.display_name, "detail": msg}
+                )
+
+        # 结束前对所有签到成功的机器人再做一次兜底已读确认，确保延迟到达的附加回复也被清除未读角标
+        if succeeded_bots:
+            await asyncio.sleep(0.8)
+            read_ok = 0
+            for bot_ref in dict.fromkeys(succeeded_bots):
+                if await mark_bot_read_safely(client, bot_ref):
+                    read_ok += 1
+            print(f"已将 {read_ok} 个签到成功的机器人对话标记为已读")
     finally:
         await client.disconnect()
 
     title = "Telegram 机器人签到异常" if failures else "Telegram 机器人签到完成"
-    send_ql_notify(title, "\n\n".join(lines))
+    submit_or_fallback_notify(
+        status="error" if failures else "ok",
+        items=report_items,
+        mark_read_bots=list(dict.fromkeys(succeeded_bots)),
+        fallback_title=title,
+        fallback_body="\n\n".join(lines),
+    )
     return 1 if failures else 0
 
 
@@ -643,7 +722,13 @@ def main() -> None:
     except Exception as exc:
         err = str(exc)
         print(f"Telegram 机器人签到执行失败：{err}", file=sys.stderr)
-        send_ql_notify("Telegram 签到配置异常", err)
+        submit_or_fallback_notify(
+            status="error",
+            items=[{"status": "error", "label": "Telegram 签到配置", "detail": err}],
+            mark_read_bots=[],
+            fallback_title="Telegram 签到配置异常",
+            fallback_body=err,
+        )
         sys.exit(1)
 
 

@@ -61,6 +61,39 @@ async function pushFromQingLong(title, content) {
   }
 }
 
+function submitToUnifiedDigest(report) {
+  if (process.env.CHECKIN_DIRECT_PUSH === "1") {
+    return Promise.reject(new Error("CHECKIN_DIRECT_PUSH=1"));
+  }
+  const helperPath = path.join(__dirname, "checkin_push_ql.py");
+  return new Promise((resolve, reject) => {
+    const child = execFile(
+      "python3",
+      [helperPath, "--report"],
+      { encoding: "utf8", timeout: 20000 },
+      (error, stdout, stderr) => {
+        if (error) {
+          reject(new Error((stderr || error.message || "").trim()));
+          return;
+        }
+        if (stdout && stdout.trim()) console.log(stdout.trim());
+        resolve();
+      }
+    );
+    child.stdin.on("error", () => {});
+    child.stdin.end(JSON.stringify(report));
+  });
+}
+
+async function reportOrFallbackPush(report, fallbackTitle, fallbackContent) {
+  try {
+    await submitToUnifiedDigest(report);
+  } catch (error) {
+    console.warn(`提交统一汇总队列失败，回退单独推送：${error.message}`);
+    await pushFromQingLong(fallbackTitle, fallbackContent);
+  }
+}
+
 function cleanText(value, maxLength = 240) {
   if (value === undefined || value === null) return "";
   const text =
@@ -466,7 +499,9 @@ async function main() {
 
   let failures = 0;
   let expired = 0;
+  let succeededCount = 0;
   const summaries = [];
+  const reportItems = [];
   for (const [index, account] of accounts.entries()) {
     const label = accountLabel(account, index, accounts.length);
     try {
@@ -476,13 +511,33 @@ async function main() {
         accounts.length,
         useRandom
       );
+      succeededCount += 1;
       summaries.push(`✅ ${summary}`);
+      const sepIdx = summary.indexOf("：");
+      const resolvedName =
+        sepIdx > 0 ? summary.slice(0, sepIdx).trim() : label;
+      const detail =
+        sepIdx > 0 ? summary.slice(sepIdx + 1).trim() : summary;
+      const itemLabel =
+        resolvedName && resolvedName !== "账号"
+          ? `NodeSeek · ${resolvedName} (@nodemaid_bot)`
+          : "NodeSeek (@nodemaid_bot)";
+      reportItems.push({ status: "ok", label: itemLabel, detail });
     } catch (error) {
       failures += 1;
       if (error instanceof AccountExpiredError) expired += 1;
       const summary = `${label}：${error.message}`;
       console.error(summary);
       summaries.push(`❌ ${summary}`);
+      const itemLabel =
+        label && label !== "账号"
+          ? `NodeSeek · ${label} (@nodemaid_bot)`
+          : "NodeSeek (@nodemaid_bot)";
+      reportItems.push({
+        status: "error",
+        label: itemLabel,
+        detail: error.message,
+      });
     }
   }
 
@@ -492,12 +547,42 @@ async function main() {
       : failures
         ? "NodeSeek签到异常"
         : "NodeSeek签到完成";
-  await pushFromQingLong(title, summaries.join("\n"));
+  await reportOrFallbackPush(
+    {
+      source: "nodeseek",
+      category: "社区与资讯",
+      name: "NodeSeek",
+      order: 20,
+      status: failures ? "error" : "ok",
+      items: reportItems,
+      mark_read_bots: succeededCount > 0 ? ["@nodemaid_bot"] : [],
+    },
+    title,
+    summaries.join("\n")
+  );
   if (failures) process.exitCode = 1;
 }
 
 main().catch(async (error) => {
   console.error(`NodeSeek 签到失败：${error.message}`);
-  await pushFromQingLong("NodeSeek账号数据异常", error.message);
+  await reportOrFallbackPush(
+    {
+      source: "nodeseek",
+      category: "社区与资讯",
+      name: "NodeSeek",
+      order: 20,
+      status: "error",
+      items: [
+        {
+          status: "error",
+          label: "NodeSeek (@nodemaid_bot)",
+          detail: error.message,
+        },
+      ],
+      mark_read_bots: [],
+    },
+    "NodeSeek账号数据异常",
+    error.message
+  );
   process.exitCode = 1;
 });

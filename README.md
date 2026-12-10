@@ -1,10 +1,11 @@
 # 青龙签到脚本
 
-本仓库提供三个青龙签到任务（订阅白名单：`ithome_ql|nodeseek_ql|tg_bot_ql`）：
+本仓库提供三个每日签到任务与一个统一汇总推送任务（订阅白名单：`ithome_ql|nodeseek_ql|tg_bot_ql|checkin_push_ql`）：
 
-- `ithome_ql.js`：IT之家签到，读取 `ITHOME_USER_HASH`。
-- `nodeseek_ql.js`：NodeSeek 签到，读取 `NODESEEK_DATA`，并调用同目录的 `nodeseek_http.py`。
-- `tg_bot_ql.py`：Telegram 多机器人自动签到（支持发送指令、复用/点击面板内联按钮、多模态视觉看图选按钮三种模式），读取 `TG_SIGN_API_ID`、`TG_SIGN_API_HASH`、`TG_SIGN_SESSION`、多条 `TG_SIGN_BOT` 及可选的 `TG_VISION_*` 变量。
+- `ithome_ql.js`：IT之家签到（默认 `8 0 * * *`），读取 `ITHOME_USER_HASH`，结果上报至统一汇总队列。
+- `nodeseek_ql.js`：NodeSeek 签到（默认 `8 0 * * *`），读取 `NODESEEK_DATA` 并调用同目录 `nodeseek_http.py`，结果上报至统一汇总队列，并在签到成功后联动清理 `@nodemaid_bot` 的签到未读消息。
+- `tg_bot_ql.py`：Telegram 多机器人自动签到（默认 `8 0 * * *`，支持发送指令、复用/点击面板内联按钮、多模态视觉看图选按钮三种模式），签到成功后自动将对应机器人会话标为已读，并将结果上报至统一汇总队列。
+- `checkin_push_ql.py`：签到汇总推送任务（默认 `9 0 * * *`），提供统一结果接收接口，自动等待所有运行中的签到任务结束后，按分类合并为**单条** Telegram 消息推送。
 
 运行前需在青龙「依赖管理 → Python3」中安装依赖：
 
@@ -12,6 +13,49 @@
 curl_cffi==0.15.0
 telethon==1.46.0
 ```
+
+---
+
+## 统一汇总推送与未读消息自动清理（`checkin_push_ql.py`）
+
+### 1. 统一推送工作机制
+
+- **定时批量汇总**：所有签到任务在 `00:08` 启动后不会各自单独发通知，而是通过 `checkin_push_ql.py` 写入本地汇总队列（`/ql/data/config/checkin_digest_state.json`，带文件排他锁并发保护）。`00:09` 启动的「签到汇总推送」会自动轮询等待所有仍在运行中的 `*_ql.*` 签到任务完成后，按分类（如 `🌐 社区与资讯`、`🤖 Telegram 机器人`）合并发送**一条** HTML 格式汇总通知。
+- **顶部状态与未读清理自检展示**：通知最顶部同时展示**签到状态**（如 `全部成功（6/6）`）与**未读清理真实复核结果**（如 `✅ 全部已读（5/5 个机器人）`）。汇总脚本在发送前会逐一复核各关联机器人的实际 `unread_count` 是否归零；一旦未读清理失效（如会话过期或仍有残留未读），顶部标题会自动切换为 `⚠️ 异常` 并列出具体报错原因。
+- **支持原路返回的机器人跳转链接**：通知中每个关联机器人（含 4 个 TG 签到机器人与 NodeSeek 对应的 `@nodemaid_bot`）均自动解析其数字 `user_id` 并渲染为 `tg://openmessage?user_id=<id>` 内部链接——规避了 Telegram 客户端点击普通 `@bot` 时默认销毁上一层会话栈的行为，点进目标机器人查看后按左上角返回箭头可直接回到「青龙面板」通知会话。
+- **手动运行自动触发**：在非 `00:08` 时段手动运行单个或多个签到任务时，上报接口会自动唤醒青龙的「签到汇总推送」任务完成合并推送，无需手动再去点推送任务。
+- **崩溃兜底与回退保护**：若某个签到脚本异常崩溃未上报，汇总脚本会自动扫描近期失败日志并补入异常提醒；若统一队列写入异常（或临时设置 `CHECKIN_DIRECT_PUSH=1`），各脚本会自动回退为原有的青龙单独通知，确保不漏报。
+
+### 2. 接入新签到脚本（统一上报接口）
+
+后续新增任何语言的签到脚本，只需将 JSON 通过标准输入传给 `python3 checkin_push_ql.py --report`（Python 脚本也可直接 `import checkin_push_ql; checkin_push_ql.submit_report({...})`）：
+
+```json
+{
+  "source": "custom_site",
+  "category": "社区与资讯",
+  "name": "站点名称",
+  "order": 25,
+  "status": "ok",
+  "items": [
+    {
+      "status": "ok",
+      "label": "站点名称",
+      "detail": "签到成功，获得 10 积分"
+    }
+  ],
+  "mark_read_bots": []
+}
+```
+
+### 3. 自动标为已读机制（不删除消息）
+
+- **直接交互的签到机器人**：`tg_bot_ql.py` 中每个签到成功的机器人会自动执行 `send_read_acknowledge` 清除未读角标（并在全部机器人跑完退出前再做一次兜底已读确认）；若某个机器人签到失败，则会保留其未读状态以便醒目排查。
+- **NodeSeek 通知机器人（`@nodemaid_bot`）**：NodeSeek 签到成功后，`checkin_push_ql.py` 会在汇总阶段连接 Telegram 检查 `@nodemaid_bot`：
+  - 自动等待刚到达的签到收益通知（`🍗` / `签到`）并将其标为已读；
+  - **防漏看保护**：由于 `@nodemaid_bot` 同时承载论坛私信、帖子评论与 `@` 提醒，若检测到在签到通知之前还存在未读的私信/评论/互动提醒，默认会保留未读角标并在汇总末尾附带一行提示（若希望无论如何一律全部标为已读，可在青龙新增环境变量 `TG_READ_NODEMAID_FORCE=1`）。
+
+---
 
 ## NodeSeek Cloudflare 后备
 
@@ -41,7 +85,7 @@ docker run -d \
 
 `--init` 用来回收浏览器退出后留下的子进程，PID 上限可防止异常情况下拖垮宿主机。镜像内置的健康检查只访问轻量的 OpenAPI 路由，不会周期性启动浏览器。不要为该服务映射公网端口。
 
-脚本通知统一调用青龙系统通知；账号数据由浏览器扩展或青龙环境变量维护。
+---
 
 ## Telegram 多机器人自动签到（`tg_bot_ql.py`）
 
@@ -63,6 +107,7 @@ docker run -d \
 
 - `TG_SIGN_JITTER_MAX`：启动前防风控随机延迟上限秒数，默认 `25`（在 `3 ~ 25` 秒间随机；设为 `0` 关闭延迟）
 - `TG_SIGN_NO_JITTER`：设为 `1` 时跳过启动前随机延迟，便于手动调试
+- `TG_READ_NODEMAID_FORCE`：设为 `1` 时强制将 `@nodemaid_bot` 所有未读消息一并标为已读（默认未开启，自动保护未读私信/评论不被误消）
 
 ### 2. 机器人配置格式（`TG_SIGN_BOT`）
 
@@ -86,5 +131,5 @@ docker run -d \
 
 日常维护无需修改代码或定时任务：
 - **查看**：在青龙「环境变量」搜索 `TG_SIGN_BOT`；
-- **新增**：新建一条名称为 `TG_SIGN_BOT` 的变量并保存，原有定时任务（`task XXhaos_ql_main/tg_bot_ql.py`，默认 `8 0 * * *`）下次执行会自动包含它；
+- **新增**：新建一条名称为 `TG_SIGN_BOT` 的变量并保存，原有定时任务（`task XXhaos_ql_main/tg_bot_ql.py`，默认 `8 0 * * *`）下次执行会自动包含它并自动汇总至统一通知；
 - **修改 / 暂停 / 删除**：直接在对应 `TG_SIGN_BOT` 行右侧点击「编辑」、「禁用」（临时停签，随时可重新启用）或「删除」。

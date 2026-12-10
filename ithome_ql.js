@@ -7,6 +7,41 @@
 "use strict";
 
 const crypto = require("crypto");
+const { execFile } = require("child_process");
+const path = require("path");
+
+function submitToUnifiedDigest(report) {
+  if (process.env.CHECKIN_DIRECT_PUSH === "1") {
+    return Promise.reject(new Error("CHECKIN_DIRECT_PUSH=1"));
+  }
+  const helperPath = path.join(__dirname, "checkin_push_ql.py");
+  return new Promise((resolve, reject) => {
+    const child = execFile(
+      "python3",
+      [helperPath, "--report"],
+      { encoding: "utf8", timeout: 20000 },
+      (error, stdout, stderr) => {
+        if (error) {
+          reject(new Error((stderr || error.message || "").trim()));
+          return;
+        }
+        if (stdout && stdout.trim()) console.log(stdout.trim());
+        resolve();
+      }
+    );
+    child.stdin.on("error", () => {});
+    child.stdin.end(JSON.stringify(report));
+  });
+}
+
+async function reportOrFallbackPush(report, fallbackTitle, fallbackContent) {
+  try {
+    await submitToUnifiedDigest(report);
+  } catch (error) {
+    console.warn(`提交统一汇总队列失败，回退单独推送：${error.message}`);
+    await pushFromQingLong(fallbackTitle, fallbackContent);
+  }
+}
 
 async function pushFromQingLong(title, content) {
   try {
@@ -115,12 +150,13 @@ async function signOne(userHash, index, total) {
     buildSignUrl(userHash, timestamp),
     USER_AGENT_SIGN
   );
-  const signText =
+  const rawSignText =
     signResult.ok === 0
       ? signResult.msg
       : signResult.ok === 1
-        ? signResult.title
+        ? signResult.title || signResult.msg || "今日已签到"
         : `未知结果：${JSON.stringify(signResult)}`;
+  const signText = String(rawSignText || "").trim() || "今日已签到";
 
   if (/请登录|未登录|登录.*失效|账号.*过期/i.test(signText)) {
     throw new Error(`账号数据已过期：${signText}`);
@@ -155,10 +191,15 @@ async function main() {
   console.log(`IT之家签到开始，共 ${accounts.length} 个账号`);
   let failures = 0;
   const summaries = [];
+  const reportItems = [];
   for (const [index, userHash] of accounts.entries()) {
+    const itemLabel =
+      accounts.length > 1 ? `IT之家 · 账号 ${index + 1}` : "IT之家";
     try {
       const summary = await signOne(userHash, index, accounts.length);
       summaries.push(`✅ ${summary}`);
+      const detail = summary.replace(/^账号(?:\s*\d+)?：/, "");
+      reportItems.push({ status: "ok", label: itemLabel, detail });
     } catch (error) {
       failures += 1;
       const summary = `${
@@ -166,10 +207,24 @@ async function main() {
       }签到失败：${error.message}`;
       console.error(summary);
       summaries.push(`❌ ${summary}`);
+      reportItems.push({
+        status: "error",
+        label: itemLabel,
+        detail: `签到失败：${error.message}`,
+      });
     }
   }
 
-  await pushFromQingLong(
+  await reportOrFallbackPush(
+    {
+      source: "ithome",
+      category: "社区与资讯",
+      name: "IT之家",
+      order: 10,
+      status: failures ? "error" : "ok",
+      items: reportItems,
+      mark_read_bots: [],
+    },
     failures ? "IT之家签到异常" : "IT之家签到完成",
     summaries.join("\n")
   );
@@ -178,6 +233,18 @@ async function main() {
 
 main().catch(async (error) => {
   console.error(`IT之家签到失败：${error.message}`);
-  await pushFromQingLong("IT之家账号数据异常", error.message);
+  await reportOrFallbackPush(
+    {
+      source: "ithome",
+      category: "社区与资讯",
+      name: "IT之家",
+      order: 10,
+      status: "error",
+      items: [{ status: "error", label: "IT之家", detail: error.message }],
+      mark_read_bots: [],
+    },
+    "IT之家账号数据异常",
+    error.message
+  );
   process.exitCode = 1;
 });
