@@ -378,6 +378,123 @@ def _is_nodemaid_checkin_text(text: str) -> bool:
     return False
 
 
+# NodeSeek 脚本报错中「结果不确定」的类型：请求可能已在服务端执行成功，只是脚本没有等到响应
+NODESEEK_UNCERTAIN_HINTS = (
+    "cloudflare",
+    "timeout",
+    "超时",
+    "浏览器",
+    "不可用",
+    "http 5",
+    "不是 json",
+    "econn",
+    "socket",
+    "network",
+)
+NODESEEK_DEFAULT_CONFIRM_WAIT = 300.0
+
+
+def _nodemaid_checkin_summary(text: str) -> str:
+    lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
+    picked = [ln for ln in lines if "签到" in ln] or lines
+    return " ".join(picked)[:120] or "签到成功"
+
+
+async def _find_today_nodemaid_checkin(
+    max_wait: float, since: Optional[dt.datetime] = None
+) -> Optional[Tuple[str, dt.datetime]]:
+    """在 @nodemaid_bot 中查找今天（本地时区 00:00 之后）的签到收益通知，最多轮询等待 max_wait 秒。"""
+    api_id_raw = get_env_value("TG_SIGN_API_ID")
+    api_hash = get_env_value("TG_SIGN_API_HASH")
+    session_str = get_env_value("TG_SIGN_SESSION")
+    if not (api_id_raw and api_hash and session_str):
+        print("未配置 TG_SIGN_* 凭证，无法通过 @nodemaid_bot 复核 NodeSeek 签到结果", file=sys.stderr)
+        return None
+
+    from telethon import TelegramClient
+    from telethon.sessions import StringSession
+
+    if since is None:
+        since = dt.datetime.now().astimezone().replace(hour=0, minute=0, second=0, microsecond=0)
+
+    client = TelegramClient(
+        StringSession(session_str),
+        int(api_id_raw),
+        api_hash,
+        **DEVICE_PARAMS,
+    )
+    try:
+        await client.connect()
+        if not await client.is_user_authorized():
+            print("TG_SIGN_SESSION 未授权，无法复核 NodeSeek 签到结果", file=sys.stderr)
+            return None
+        start = time.monotonic()
+        last_log = start
+        while True:
+            msgs = await client.get_messages("@nodemaid_bot", limit=10)
+            for m in msgs:
+                if m.out or not _is_nodemaid_checkin_text(m.raw_text or ""):
+                    continue
+                if m.date.astimezone() >= since:
+                    return (m.raw_text or "", m.date.astimezone())
+            now_mono = time.monotonic()
+            if now_mono - start >= max_wait:
+                return None
+            if now_mono - last_log >= 30:
+                print(f"仍在等待 @nodemaid_bot 的今日签到通知（已等待 {int(now_mono - start)} 秒）...")
+                last_log = now_mono
+            await asyncio.sleep(5)
+    except Exception as exc:
+        print(f"通过 @nodemaid_bot 复核 NodeSeek 签到结果时出错：{exc}", file=sys.stderr)
+        return None
+    finally:
+        try:
+            await client.disconnect()
+        except Exception:
+            pass
+
+
+def _reconcile_nodeseek_with_nodemaid(reports: List[Dict[str, Any]]) -> None:
+    """NodeSeek 脚本报错时，以 @nodemaid_bot 的今日签到通知为准复核最终结果（就地修改 reports）。"""
+    for rep in reports:
+        if rep.get("source") != "nodeseek":
+            continue
+        items = rep.get("items") or []
+        # @nodemaid_bot 只对应绑定的单个 NodeSeek 账号，多账号时无法区分，跳过复核
+        if len(items) != 1 or str(items[0].get("status") or "ok") == "ok":
+            continue
+        item = items[0]
+        detail = str(item.get("detail") or "")
+        uncertain = any(h in detail.lower() for h in NODESEEK_UNCERTAIN_HINTS)
+        try:
+            wait_cfg = float(get_env_value("NODESEEK_CONFIRM_WAIT") or NODESEEK_DEFAULT_CONFIRM_WAIT)
+        except ValueError:
+            wait_cfg = NODESEEK_DEFAULT_CONFIRM_WAIT
+        max_wait = max(0.0, wait_cfg) if uncertain else 0.0
+        print(
+            f"NodeSeek 脚本报告失败，正在通过 @nodemaid_bot 复核今日实际签到结果"
+            f"（最多等待 {int(max_wait)} 秒）..."
+        )
+        found = asyncio.run(_find_today_nodemaid_checkin(max_wait))
+        if found:
+            text, when = found
+            item["status"] = "ok"
+            item["detail"] = (
+                f"{_nodemaid_checkin_summary(text)}"
+                f"（脚本当时未等到响应，已由 @nodemaid_bot 于 {when:%H:%M:%S} 确认签到成功）"
+            )
+            item["script_error"] = detail
+            rep["status"] = "ok"
+            mark_bots = list(rep.get("mark_read_bots") or [])
+            if "@nodemaid_bot" not in mark_bots:
+                mark_bots.append("@nodemaid_bot")
+            rep["mark_read_bots"] = mark_bots
+            print(f"✅ @nodemaid_bot 已确认 NodeSeek 今日签到成功（{when:%H:%M:%S}），已修正汇总结果")
+        elif max_wait > 0:
+            item["detail"] = f"{detail}（已等待 {int(max_wait)} 秒，@nodemaid_bot 仍未发送今日签到通知）"
+            print("❌ @nodemaid_bot 未发送今日签到通知，维持失败结果")
+
+
 async def _mark_and_verify_bots_read(
     bots_to_mark: List[str],
     all_mentioned_bots: List[str],
@@ -822,6 +939,9 @@ def flush_digest(initial_delay: float = 0.0, max_wait_seconds: float = 240.0) ->
         if not reports:
             print("今日暂无任何可展示的签到结果")
             return 0
+
+        # NodeSeek 若因请求超时等「结果不确定」原因报错，以 @nodemaid_bot 的今日签到通知为准复核
+        _reconcile_nodeseek_with_nodemaid(reports)
 
         # 收集所有签到成功后需要清理并复核未读消息的机器人，以及所有条目中提及的机器人用户名
         bots_to_mark: List[str] = []
